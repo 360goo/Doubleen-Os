@@ -1,0 +1,7 @@
+# Generated / downloaded — don't upload these
+bzImage
+initramfs.cpio.gz
+python.tar.gz
+rootfs/
+linux/
+*.tar.gz

@@ -1,0 +1,13 @@
+#!/bin/sh
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev 2>/dev/null
+hostname doubleen
+export PATH=/bin:/sbin:/opt/python/bin
+cd /root
+# Launch Doubleen OS (your Python program) as the interface.
+# If it exits or crashes, fall back to a shell so you're not stuck.
+/bin/python /root/doubleen.py
+echo ""
+echo "[Doubleen OS exited - dropping to shell]"
+exec /bin/sh
