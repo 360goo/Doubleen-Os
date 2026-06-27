@@ -5,3 +5,5 @@ python.tar.gz
 rootfs/
 linux/
 *.tar.gz
+data.img
+doubleen-release/
