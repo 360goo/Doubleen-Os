@@ -23,4 +23,4 @@ Requires a Linux environment with `qemu-system-x86`, `cpio`, `gcc`, `make`.
 The kernel and initramfs are generated (not stored here). See CUSTOMIZE.md.
 
 ## Status
-v0.01 — text-based. GUI planned for the future.
+v0.06 gui version.
