@@ -1,0 +1,40 @@
+
+@import url('https://fonts.googleapis.com/css2?family=Oswald:wght@200..700&display=swap');
+.title{
+    font-family: "Oswald", sans-serif;
+    text-align: center;
+    font-size: 32px;
+    color: whitesmoke;
+}
+body{
+    background-color:#1b2540
+}
+.maintext{
+    font-family: "Oswald", sans-serif;
+    color:whitesmoke
+}
+img {
+    max-width: 100%;
+}
+.imageofmenu{
+    font-family: "Oswald", sans-serif;
+    color: whitesmoke;
+    font-style: italic;
+    font-size: 12px
+}
+.image{
+    border: 4px solid whitesmoke
+}
+.btn{
+    display: inline-block;
+    background-color: whitesmoke;
+    color: #1b2540;
+    font-family: "Oswald", sans-serif;
+    font-size: 28px;
+    padding: 15px 30px;
+    border-radius: 0;
+    text-decoration: none;
+}
+.btn:hover {
+    background-color: #ffe680;
+}
