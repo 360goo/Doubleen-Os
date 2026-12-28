@@ -1,0 +1,427 @@
+#!/usr/bin/python3
+# pdf - Doubleen OS PDF viewer (uses MuPDF's mutool, draws straight to the screen)
+#   pdf              list the PDFs in your doubleen folder and pick one
+#   pdf file.pdf     open a file
+# Keys: right / n / space = next page, left / p = previous page,
+#       w = fit width (then up/down to scroll), f = fit page, q = quit
+import os, sys, subprocess, termios, tty, glob
+
+FOLDER = "/run/doubleen"
+FB = os.environ.get("DOUBLEEN_FB", "/dev/fb0")
+
+
+def fb_info():
+    base = "/sys/class/graphics/fb0/"
+    try:
+        w, h = open(base + "virtual_size").read().strip().split(",")
+        bpp = int(open(base + "bits_per_pixel").read())
+        stride = int(open(base + "stride").read())
+        return int(w), int(h), bpp, stride
+    except OSError:
+        w, h = os.environ.get("DOUBLEEN_FB_SIZE", "1280,800").split(",")
+        return int(w), int(h), 32, int(w) * 4
+
+
+HTML_EXT = (".html", ".htm", ".xhtml")
+
+
+def is_html(path):
+    return path.lower().endswith(HTML_EXT)
+
+
+def layout_args(path):
+    """Web pages have no fixed page size: lay them out to fit the screen."""
+    if not is_html(path):
+        return []
+    fw, fh = fb_info()[:2]
+    return ["-W", str(fw * 3 // 4), "-H", str(fh * 3 // 4), "-S", "12"]
+
+
+def page_count(path):
+    if is_html(path):
+        fw, fh = fb_info()[:2]
+        js = "/tmp/count.js"
+        open(js, "w").write("var d=Document.openDocument(scriptArgs[0]);"
+                            "d.layout(%d,%d,12);print(d.countPages());" % (fw * 3 // 4, fh * 3 // 4))
+        out = subprocess.run(["mutool", "run", js, path], capture_output=True, text=True).stdout.strip()
+        return int(out) if out.isdigit() else 1
+    out = subprocess.run(["mutool", "info", path], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.startswith("Pages:"):
+            return int(line.split()[1])
+    return 1
+
+
+def render(path, page, width, height):
+    """Ask MuPDF for one page as raw RGB pixels that fit width x height."""
+    tmp = "/tmp/pdfpage.pam"
+    args = ["mutool", "draw", "-q", "-F", "pam", "-c", "rgb", "-o", tmp, "-w", str(width)]
+    if height:
+        args += ["-h", str(height)]
+    subprocess.run(args + layout_args(path) + [path, str(page)], capture_output=True)
+    data = open(tmp, "rb").read()
+    end = data.index(b"ENDHDR\n") + 7
+    head = dict(l.split(" ", 1) for l in data[:end].decode().splitlines()[1:-1])
+    return int(head["WIDTH"]), int(head["HEIGHT"]), data[end:]
+
+
+def show(rgb, pw, ph, scroll, fw, fh, bpp, stride):
+    """Copy the page into the screen memory, centred, with a dark background."""
+    screen = bytearray(b"\x20\x18\x10\x00" * (stride // 4) * fh)  # dark blue-grey
+    x0 = max(0, (fw - pw) // 2)
+    y0 = max(0, (fh - ph) // 2)
+    rows = min(ph - scroll, fh - y0)
+    cols = min(pw, fw - x0)
+    for r in range(rows):
+        src = rgb[((scroll + r) * pw) * 3:((scroll + r) * pw + cols) * 3]
+        line = bytearray(cols * 4)
+        line[0::4] = src[2::3]   # blue
+        line[1::4] = src[1::3]   # green
+        line[2::4] = src[0::3]   # red
+        at = (y0 + r) * stride + x0 * 4
+        screen[at:at + cols * 4] = line
+    with open(FB, "r+b" if os.path.exists(FB) else "wb") as f:
+        f.write(screen)
+
+
+def read_key():
+    ch = sys.stdin.read(1)
+    if ch == "\x1b":
+        seq = sys.stdin.read(2)
+        return {"[C": "right", "[D": "left", "[A": "up", "[B": "down"}.get(seq, "")
+    return ch
+
+
+def pick_file():
+    kinds = HTML_EXT if os.path.basename(sys.argv[0]) == "html" else (".pdf",)
+    files = sorted(f for f in glob.glob(FOLDER + "/*") if f.lower().endswith(kinds))
+    if not files:
+        print("Nothing found. Put your files in the doubleen folder on your stick.")
+        return None
+    for n, f in enumerate(files, start=1):
+        print(n, "-", os.path.basename(f))
+    choice = input("Pick a number: ").strip()
+    if choice.isdigit() and 1 <= int(choice) <= len(files):
+        return files[int(choice) - 1]
+    return None
+
+
+def view(path):
+    fw, fh, bpp, stride = fb_info()
+    if bpp != 32:
+        print("This screen mode is not supported yet:", bpp, "bits")
+        return
+    total = page_count(path)
+    page, fit_width, scroll = 1, False, 0
+    old = termios.tcgetattr(sys.stdin)
+    sys.stdout.write("\033[?25l\033[2J")  # hide cursor, clear text
+    sys.stdout.flush()
+    try:
+        tty.setcbreak(sys.stdin)
+        while True:
+            if fit_width:
+                pw, ph, rgb = render(path, page, fw, 0)
+            else:
+                pw, ph, rgb = render(path, page, fw, fh)
+            scroll = max(0, min(scroll, ph - fh))
+            show(rgb, pw, ph, scroll, fw, fh, bpp, stride)
+            key = read_key()
+            if key in ("q", "Q", "\x1b"):
+                break
+            elif key in ("right", "n", " ") and page < total:
+                page, scroll = page + 1, 0
+            elif key in ("left", "p") and page > 1:
+                page, scroll = page - 1, 0
+            elif key == "w":
+                fit_width, scroll = True, 0
+            elif key == "f":
+                fit_width, scroll = False, 0
+            elif key == "down":
+                scroll += fh // 4
+            elif key == "up":
+                scroll -= fh // 4
+    finally:
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
+        sys.stdout.write("\033[2J\033[H\033[?25h")  # clear, cursor back
+        sys.stdout.flush()
+
+
+def show_and_wait(path):
+    """Show one page full screen, wait for one key, print it (for GUI menus)."""
+    fw, fh, bpp, stride = fb_info()
+    old = termios.tcgetattr(sys.stdin)
+    sys.stderr.write("\033[?25l\033[2J"); sys.stderr.flush()
+    try:
+        tty.setcbreak(sys.stdin)
+        pw, ph, rgb = render(path, 1, fw, fh)
+        show(rgb, pw, ph, 0, fw, fh, bpp, stride)
+        key = read_key()
+    finally:
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
+        sys.stderr.write("\033[2J\033[H\033[?25h"); sys.stderr.flush()
+    print(key)
+
+
+# ---------- clickable pages: html --click menu.html ----------
+import struct, select, glob as _glob, time as _time
+
+EV = struct.Struct("llHHi")
+
+
+def page_links(path):
+    """Ask MuPDF where the <a href> links are. Returns [(x0,y0,x1,y1,href)] in screen pixels."""
+    fw, fh = fb_info()[:2]
+    W, H = fw * 3 // 4, fh * 3 // 4
+    js = "/tmp/links.js"
+    open(js, "w").write(
+        "var d=Document.openDocument(scriptArgs[0]);d.layout(%d,%d,12);"
+        "var L=d.loadPage(0).getLinks();for(var i=0;i<L.length;i++){var l=L[i];"
+        "var b=l.getBounds?l.getBounds():l.bounds;var u=l.getURI?l.getURI():l.uri;"
+        "print(b.join(' ')+' '+u);}" % (W, H))
+    out = subprocess.run(["mutool", "run", js, path], capture_output=True, text=True).stdout
+    k = fw / W
+    links = []
+    for line in out.splitlines():
+        parts = line.split(" ", 4)
+        if len(parts) == 5:
+            x0, y0, x1, y1 = (float(v) * k for v in parts[:4])
+            href = parts[4].rstrip("/").split("/")[-1].split("#")[-1]
+            links.append((x0, y0, x1, y1, href))
+    return links
+
+
+def nearest_link(links, x, y, reach=80):
+    best, bestd = None, reach
+    for x0, y0, x1, y1, href in links:
+        dx = max(x0 - x, 0, x - x1)
+        dy = max(y0 - y, 0, y - y1)
+        d = (dx * dx + dy * dy) ** 0.5
+        if d < bestd:
+            best, bestd = href, d
+    return best
+
+
+def link_under(links, x, y, reach=80):
+    best, bestd = None, reach
+    for L in links:
+        x0, y0, x1, y1, href = L
+        dx = max(x0 - x, 0, x - x1)
+        dy = max(y0 - y, 0, y - y1)
+        d = (dx * dx + dy * dy) ** 0.5
+        if d < bestd:
+            best, bestd = L, d
+    return best
+
+
+class Outline:
+    """The pointer turned into a border around a big button."""
+    def __init__(self, fd, fw, fh, stride):
+        self.fd, self.fw, self.fh, self.stride = fd, fw, fh, stride
+        self.saved = None
+        self.rect = None
+
+    def hide(self):
+        if self.saved:
+            for at, data in self.saved:
+                os.pwrite(self.fd, data, at)
+        self.saved, self.rect = None, None
+
+    def draw(self, rect, pad=14, thick=4):
+        self.hide()
+        x0 = max(0, int(rect[0]) - pad); x1 = min(self.fw - 1, int(rect[2]) + pad)
+        y0 = max(0, int(rect[1]) - pad); y1 = min(self.fh - 1, int(rect[3]) + pad)
+        self.saved, self.rect = [], rect
+        white = b"\xff\xff\xff\x00"
+        def put(x, y, n):
+            if n <= 0 or not (0 <= y < self.fh):
+                return
+            at = y * self.stride + x * 4
+            self.saved.append((at, os.pread(self.fd, n * 4, at)))
+            os.pwrite(self.fd, white * n, at)
+        for t in range(thick):
+            put(x0, y0 + t, x1 - x0 + 1)
+            put(x0, y1 - t, x1 - x0 + 1)
+        for y in range(y0 + thick, y1 - thick + 1):
+            put(x0, y, thick)
+            put(x1 - thick + 1, y, thick)
+
+
+def grow_to_box(links, rgb, pw, ph):
+    """MuPDF gives the box around a link's words. Grow it to the whole coloured button."""
+    def px(x, y):
+        i = (y * pw + x) * 3
+        return rgb[i:i + 3]
+    page_bg = px(1, 1)
+    out = []
+    for x0, y0, x1, y1, href in links:
+        x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
+        ym = min(ph - 1, max(0, (y0 + y1) // 2))
+        sx = max(0, x0 - 3)
+        col = px(sx, ym)
+        if col == page_bg:              # no button box behind the words: keep as is
+            out.append((x0, y0, x1, y1, href)); continue
+        L, R, T, B = sx, max(sx, min(pw - 1, x1 + 3)), ym, ym
+        while L > 0 and px(L - 1, ym) == col: L -= 1
+        while R < pw - 1 and px(R + 1, ym) == col: R += 1
+        while T > 0 and px(sx, T - 1) == col: T -= 1
+        while B < ph - 1 and px(sx, B + 1) == col: B += 1
+        out.append((L, T, R, B, href))
+    return out
+
+
+_UNUSED_ARROW = ["X", "XX", "X.X", "X..X", "X...X", "X....X", "X.....X", "X......X",
+         "X.......X", "X........X", "X.....XXXX", "X..X..X", "X.X X..X", "XX  X..X", "X    XX"]
+
+
+class Pointer:
+    """Birdy the Bird as the mouse pointer. The tip of his beak is the click spot."""
+    def __init__(self, fw, fh, stride):
+        self.fw, self.fh, self.stride = fw, fh, stride
+        self.x, self.y = fw // 2, fh // 2
+        self.saved = None
+        self.fd = os.open(FB, os.O_RDWR)
+        try:
+            data = open("/usr/share/doubleen/birdy.cur", "rb").read()
+            self.w, self.h, self.hx, self.hy = data[0], data[1], data[2], data[3]
+            self.img = data[4:]
+        except OSError:                       # plain arrow if Birdy is missing
+            self.w, self.h, self.hx, self.hy = 1, 1, 0, 0
+            self.img = b"\x00\x00\x00\xff"
+
+    def hide(self):
+        if self.saved:
+            for at, data in self.saved:
+                os.pwrite(self.fd, data, at)
+        self.saved = None
+
+    def draw(self):
+        self.saved = []
+        left = self.x - self.hx
+        for r in range(self.h):
+            y = self.y - self.hy + r
+            if not 0 <= y < self.fh:
+                continue
+            c0, c1 = max(0, -left), min(self.w, self.fw - left)
+            if c1 <= c0:
+                continue
+            at = y * self.stride + (left + c0) * 4
+            old = os.pread(self.fd, (c1 - c0) * 4, at)
+            self.saved.append((at, old))
+            line = bytearray(old)
+            for c in range(c0, c1):
+                i = (r * self.w + c) * 4
+                al = self.img[i + 3]
+                if al:
+                    o = (c - c0) * 4
+                    for k in range(3):
+                        line[o + k] = (self.img[i + k] * al + line[o + k] * (255 - al)) // 255
+            os.pwrite(self.fd, bytes(line), at)
+
+    def move(self, dx, dy):
+        self.hide()
+        self.x = max(0, min(self.fw - 1, self.x + dx))
+        self.y = max(0, min(self.fh - 1, self.y + dy))
+        self.draw()
+
+
+def show_and_click(path):
+    """Show a page with a mouse pointer. Prints the href of the clicked link (or the key pressed)."""
+    fw, fh, bpp, stride = fb_info()
+    links = page_links(path)
+    old = termios.tcgetattr(sys.stdin)
+    sys.stderr.write("\033[?25l\033[2J"); sys.stderr.flush()
+    devs = []
+    for d in _glob.glob("/dev/input/event*"):
+        try:
+            devs.append(os.open(d, os.O_RDONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+    result = ""
+    try:
+        tty.setcbreak(sys.stdin)
+        pw, ph, rgb = render(path, 1, fw, fh)
+        show(rgb, pw, ph, 0, fw, fh, bpp, stride)
+        links = grow_to_box(links, rgb, pw, ph)
+        ptr = Pointer(fw, fh, stride)
+        ptr.draw()
+        outline = Outline(ptr.fd, fw, fh, stride)
+        last = {}            # touchpad: last absolute position while a finger is down
+        touch_start = None
+        moved = 0
+        while not result:
+            ready, _, _ = select.select(devs + [sys.stdin], [], [])
+            if sys.stdin in ready:
+                result = read_key()
+                break
+            for fd in ready:
+                try:
+                    data = os.read(fd, EV.size * 64)
+                except OSError:
+                    continue
+                dx = dy = 0
+                for i in range(0, len(data) - EV.size + 1, EV.size):
+                    _, _, t, code, val = EV.unpack_from(data, i)
+                    if t == 2 and code == 0: dx += val * 2          # mouse
+                    elif t == 2 and code == 1: dy += val * 2
+                    elif t == 3 and code in (0, 1):                 # touchpad
+                        key = (fd, code)
+                        if key in last:
+                            step = (val - last[key]) * 2
+                            if code == 0: dx += step
+                            else: dy += step
+                            moved += abs(step)
+                        last[key] = val
+                    elif t == 1 and code == 330:                    # finger down / up
+                        if val:
+                            touch_start, moved = _time.time(), 0
+                        else:
+                            for k in [k for k in last if k[0] == fd]:
+                                del last[k]
+                            if touch_start and _time.time() - touch_start < 0.25 and moved < 30:
+                                result = nearest_link(links, ptr.x, ptr.y) or ""
+                            touch_start = None
+                    elif t == 1 and code == 272 and val == 1:       # left click
+                        result = nearest_link(links, ptr.x, ptr.y) or ""
+                if dx or dy:
+                    ptr.x = max(0, min(fw - 1, ptr.x + dx))
+                    ptr.y = max(0, min(fh - 1, ptr.y + dy))
+                    L = link_under(links, ptr.x, ptr.y, reach=30)
+                    big = L and (L[2] - L[0]) >= 200 and (L[3] - L[1]) >= 30
+                    if big:
+                        if outline.rect != L:
+                            ptr.hide(); outline.draw(L)
+                    else:
+                        outline.hide(); ptr.hide(); ptr.draw()
+                if result:
+                    break
+    finally:
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
+        for fd in devs:
+            os.close(fd)
+        sys.stderr.write("\033[2J\033[H\033[?25h"); sys.stderr.flush()
+    print(result)
+
+
+if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "--click":
+    page = sys.argv[2]
+    if not os.path.exists(page) and os.path.exists(os.path.join(FOLDER, page)):
+        page = os.path.join(FOLDER, page)
+    show_and_click(page)
+    sys.exit(0)
+
+if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "--key":
+    page = sys.argv[2]
+    if not os.path.exists(page) and os.path.exists(os.path.join(FOLDER, page)):
+        page = os.path.join(FOLDER, page)
+    show_and_wait(page)
+    sys.exit(0)
+
+if __name__ == "__main__":
+    target = sys.argv[1] if len(sys.argv) > 1 else pick_file()
+    if target:
+        if not os.path.exists(target) and os.path.exists(os.path.join(FOLDER, target)):
+            target = os.path.join(FOLDER, target)
+        if os.path.exists(target):
+            view(target)
+        else:
+            print("Can't find that PDF:", target)

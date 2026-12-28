@@ -1,0 +1,122 @@
+#!/bin/sh
+# Doubleen OS start-up. The kernel runs this first.
+export PATH=/sbin:/bin:/usr/bin TERM=linux HOME=/root
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mkdir -p /root /run/doubleen
+exec </dev/console >/dev/console 2>&1
+dmesg -n 1
+clear
+echo
+echo "  Doubleen OS is starting..."
+
+# Load the drivers the hardware asks for
+load_drivers() {
+    find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u | xargs -r /sbin/modprobe -qab 2>/dev/null
+    /sbin/modprobe -qa qcom_hwspinlock smem spmi-pmic-arb qcom-spmi-pmic pinctrl-spmi-gpio qcom_spmi-regulator \
+        phy-qcom-eusb2-repeater phy-nxp-ptn3222 phy-qcom-snps-eusb2 phy-qcom-qmp-combo phy-qcom-qmp-usb \
+        ps883x gpio-sbu-mux xhci-plat-hcd dwc3-qcom dwc3 onboard_usb_dev \
+        qrtr qrtr-smd qcom_pd_mapper qcom_q6v5_pas snd-soc-x1e80100 usb_storage sd_mod i2c_hid_of hid_multitouch hid_generic usbhid 2>/dev/null
+}
+
+# Find the DOUBLEEN stick (wait up to about a minute)
+found=""
+i=0
+while [ $i -lt 60 ]; do
+    load_drivers
+    dev="$(findfs LABEL=DOUBLEEN 2>/dev/null)"
+    if [ -n "$dev" ] && mount -t vfat -o ro "$dev" /mnt/stick 2>/dev/null; then
+        found=yes; break
+    fi
+    sleep 1; i=$((i+1))
+done
+
+if [ -n "$found" ]; then
+    # Laptop firmware, if the stick has it
+    if [ -d /mnt/stick/firmware ]; then
+        mkdir -p /usr/lib/firmware && cp -r /mnt/stick/firmware/. /usr/lib/firmware/
+    fi
+    # Your apps: everything in the stick's doubleen folder
+    [ -d /mnt/stick/doubleen ] && cp -r /mnt/stick/doubleen/. /run/doubleen/
+fi
+# Keep loading drivers for 60 seconds: some (like the laptop keyboard)
+# only appear after the drivers they sit on have started
+( n=0; while [ $n -lt 60 ]; do load_drivers; sleep 1; n=$((n+1)); done ) &
+
+# Save a log onto the stick after 45 seconds, to help fix problems
+( sleep 100
+  grep -q " /mnt/stick " /proc/mounts || { dev="$(findfs LABEL=DOUBLEEN 2>/dev/null)"; [ -n "$dev" ] && mount -t vfat -o ro "$dev" /mnt/stick 2>/dev/null; }
+  if mount -o remount,rw /mnt/stick 2>/dev/null; then
+      { echo "== kernel"; uname -a
+        echo "== input devices"; cat /proc/bus/input/devices
+        echo "== drivers loaded"; cat /proc/modules | cut -d" " -f1 | sort
+        echo "== sound"; cat /run/audvid.log 2>/dev/null
+        echo "== messages"; dmesg
+      } > /mnt/stick/doubleen-log.txt 2>&1
+      sync; mount -o remount,ro /mnt/stick
+  fi ) &
+
+[ -f /run/doubleen/doubleen.py ] || cp /doubleen/doubleen.py /run/doubleen/
+
+# zram: compressed swap in RAM, so small-RAM computers can do more
+( /sbin/modprobe -q zstd; /sbin/modprobe -q lz4; /sbin/modprobe -q zram && {
+    mem=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+    echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null
+    echo $((mem * 1024)) > /sys/block/zram0/disksize
+    mkswap /dev/zram0 >/dev/null 2>&1 && swapon /dev/zram0 2>/dev/null
+} ) &
+
+# AudVid sound: start the speakers in the background
+/usr/bin/audvid-start &
+
+# Capture keys: Compute key + S = screenshot, Compute key + R = record screen
+python3 /usr/bin/dos-keys >/dev/null 2>&1 &
+
+# Spare text console on Ctrl+Alt+F2 (for fixing things)
+setsid sh -c 'exec sh </dev/tty2 >/dev/tty2 2>&1' &
+
+# Keyboard check mode (chosen in the boot menu): show what loaded, no apps
+if grep -q doubleen.check /proc/cmdline; then
+    echo
+    echo "  Sound check: please wait 100 seconds..."
+    sleep 100
+    {
+      echo "== Sound check 4 =="
+      echo "-- keyboard: $(grep -c 'Keyboard' /proc/bus/input/devices) found"
+      for d in phy-nxp-ptn3222 eusb2-repeater qcom-snps-eusb2-hsphy qcom-qmp-usb-phy qcom-qmp-combo-phy dwc3-qcom dwc3 xhci-hcd usb-storage sd; do
+        n=$(find /sys/bus/*/drivers/$d -maxdepth 1 -type l ! -name module 2>/dev/null | wc -l)
+        echo "   $d: $n bound"
+      done
+      echo "-- usb devices: $(ls /sys/bus/usb/devices 2>/dev/null | tr '\n' ' ')"
+      echo "-- disks: $(ls /sys/block 2>/dev/null | tr '\n' ' ')"
+      echo "-- sound:"; cat /run/audvid.log 2>/dev/null | tail -8
+      echo "-- messages:"; dmesg | grep -iE 'remoteproc|adsp|q6|apm|snd|sound|wsa|wcd|soundwire|pd.mapper|tplg|firmware' | grep -v 'registered new' | tail -16
+        } > /run/check.txt 2>&1
+    clear; cat /run/check.txt
+    grep -q " /mnt/stick " /proc/mounts || { dev="$(findfs LABEL=DOUBLEEN 2>/dev/null)"; [ -n "$dev" ] && mount -t vfat -o ro "$dev" /mnt/stick 2>/dev/null; }
+    if mount -o remount,rw /mnt/stick 2>/run/rw.err; then
+        cp /run/check.txt /mnt/stick/doubleen-check.txt
+        cp /run/audvid.log /mnt/stick/audvid-log.txt 2>/dev/null
+        dmesg > /mnt/stick/doubleen-log.txt
+        sync; mount -o remount,ro /mnt/stick
+        echo "-- saved doubleen-check.txt and doubleen-log.txt on the stick"
+    else
+        echo "-- could not save to stick: $(cat /run/rw.err)"
+    fi
+    echo
+    echo "  Take a photo of this screen, then hold the power button."
+    while true; do sleep 1000; done
+fi
+
+# Run Doubleen OS. If it stops, start it again.
+cd /run/doubleen
+while true; do
+    clear
+    setsid cttyhack python3 doubleen.py
+    echo
+    echo "  Doubleen OS restarting..."
+    sleep 2
+done

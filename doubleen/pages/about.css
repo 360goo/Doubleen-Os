@@ -1,0 +1,17 @@
+@font-face { font-family: Oswald; src: url(fonts/Oswald-Regular.ttf); }
+@font-face { font-family: Oswald; font-weight: bold; src: url(fonts/Oswald-Bold.ttf); }
+
+body { font-family: Oswald; }
+.heading{
+    text-align: center;
+    color:whitesmoke;
+    font-size: 64px
+}
+body{
+    color: #ffffff;
+    background: #4f46e5
+}
+.main_text{
+    color: whitesmoke;
+    font-size: 32px;
+}

@@ -1,0 +1,10 @@
+# big OS images go in GitHub Releases, not in the repo
+*.img
+*.iso
+# laptop firmware is HP/Qualcomm's and must not be shared
+firmware/
+*.mbn
+*.elf
+*.jsn
+# videos
+*.mp4
